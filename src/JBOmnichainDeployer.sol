@@ -24,7 +24,6 @@ import {JBOwnable} from "@bananapus/ownable-v6/src/JBOwnable.sol";
 import {JBPermissionIds} from "@bananapus/permission-ids-v6/src/JBPermissionIds.sol";
 import {IJBPeerChainAdjustedAccounts} from "@bananapus/suckers-v6/src/interfaces/IJBPeerChainAdjustedAccounts.sol";
 import {IJBSuckerRegistry} from "@bananapus/suckers-v6/src/interfaces/IJBSuckerRegistry.sol";
-import {JBPeerChainAdjustedAccountsLib} from "@bananapus/suckers-v6/src/libraries/JBPeerChainAdjustedAccountsLib.sol";
 import {JBSourceContext} from "@bananapus/suckers-v6/src/structs/JBSourceContext.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
 import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
@@ -702,8 +701,9 @@ contract JBOmnichainDeployer is
     /// balance that should be included in cross-chain snapshots. Without forwarding, the extra hook's peer-chain
     /// adjustments are silently masked, causing the bonding curve to use only local values and over-reclaiming on peer
     /// chains.
-    /// @dev Part of `IJBPeerChainAdjustedAccounts`. Uses staticcall to safely handle extra hooks that do not implement
-    /// this interface.
+    /// @dev Part of `IJBPeerChainAdjustedAccounts`. Checks `IERC165` support before calling directly so extra hooks
+    /// that do not implement this interface return empty deterministically while reverting or gas-starved hooks fail
+    /// closed instead of silently stripping cross-chain adjustments.
     /// @param projectId The ID of the project to snapshot.
     /// @return supply The extra supply to include in `sourceTotalSupply`.
     /// @return contexts The extra per-context surplus and balance to include in the snapshot, un-valued.
@@ -720,13 +720,12 @@ contract JBOmnichainDeployer is
         JBDeployerHookConfig memory extraHook = _extraDataHookOf[projectId][ruleset.id];
         if (address(extraHook.dataHook) == address(0)) return (0, new JBSourceContext[](0));
 
-        // Forward via staticcall — the extra hook may or may not implement IJBPeerChainAdjustedAccounts.
-        (bool success, bytes memory data) = address(extraHook.dataHook)
-            .staticcall(abi.encodeCall(IJBPeerChainAdjustedAccounts.peerChainAdjustedAccountsOf, (projectId)));
+        // Ask via ERC-165 whether the extra hook implements IJBPeerChainAdjustedAccounts, then call directly.
+        if (!IERC165(address(extraHook.dataHook)).supportsInterface(type(IJBPeerChainAdjustedAccounts).interfaceId)) {
+            return (0, new JBSourceContext[](0));
+        }
 
-        if (!success) return (0, new JBSourceContext[](0));
-
-        return JBPeerChainAdjustedAccountsLib.decode(data);
+        return IJBPeerChainAdjustedAccounts(address(extraHook.dataHook)).peerChainAdjustedAccountsOf(projectId);
     }
 
     //*********************************************************************//
