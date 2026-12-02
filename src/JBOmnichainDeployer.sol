@@ -19,6 +19,7 @@ import {JBPayHookSpecification} from "@bananapus/core-v6/src/structs/JBPayHookSp
 import {JBPermissionsData} from "@bananapus/core-v6/src/structs/JBPermissionsData.sol";
 import {JBRuleset} from "@bananapus/core-v6/src/structs/JBRuleset.sol";
 import {JBRulesetConfig} from "@bananapus/core-v6/src/structs/JBRulesetConfig.sol";
+import {JBSignedPermissionsData} from "@bananapus/core-v6/src/structs/JBSignedPermissionsData.sol";
 import {JBTerminalConfig} from "@bananapus/core-v6/src/structs/JBTerminalConfig.sol";
 import {JBOwnable} from "@bananapus/ownable-v6/src/JBOwnable.sol";
 import {JBPermissionIds} from "@bananapus/permission-ids-v6/src/JBPermissionIds.sol";
@@ -66,6 +67,11 @@ contract JBOmnichainDeployer is
 
     /// @notice Thrown when a data hook is invalid for the project ruleset being configured.
     error JBOmnichainDeployer_InvalidHook(address hook, uint256 projectId, uint256 rulesetId);
+
+    /// @notice Thrown when an inline signed permission grant does not target this deployer or the requested project.
+    error JBOmnichainDeployer_InvalidSignedPermissions(
+        address expectedOperator, address actualOperator, uint256 expectedProjectId, uint256 actualProjectId
+    );
 
     /// @notice Thrown when an empty `rulesetConfigurations` array is passed to a simplified overload that needs at
     /// least one ruleset to derive a default 721 config.
@@ -181,27 +187,49 @@ contract JBOmnichainDeployer is
         override
         returns (address[] memory suckers)
     {
-        // Resolve the project owner once because Juicebox permissions are checked against the owner's permission table.
+        // Enforce caller permissions before deploying suckers.
+        _requireDeploySuckersPermissions({
+            owner: PROJECTS.ownerOf(projectId),
+            projectId: projectId,
+            suckerDeploymentConfiguration: suckerDeploymentConfiguration
+        });
+
+        return _deploySuckersFor({projectId: projectId, suckerDeploymentConfiguration: suckerDeploymentConfiguration});
+    }
+
+    /// @notice Deploy new cross-chain suckers for an existing project, applying an inline signed permission grant to
+    /// authorize this deployer in the same transaction.
+    /// @dev Only the project's owner or an operator with `JBPermissionIds.DEPLOY_SUCKERS` (plus
+    /// `JBPermissionIds.SET_SUCKER_PEER` for explicit peers) can call this. If this deployer already holds all
+    /// permissions in `signedPermissions`, the signature is skipped so mempool front-running cannot DoS the call.
+    /// @param projectId The ID of the project to deploy suckers for.
+    /// @param suckerDeploymentConfiguration The suckers to set up for the project.
+    /// @param signedPermissions The signed permission grant targeting this deployer and `projectId`.
+    /// @param signature The project owner's EIP-712 or ERC-1271 signature over `signedPermissions`.
+    /// @return suckers The addresses of the deployed suckers.
+    function deploySuckersFor(
+        uint256 projectId,
+        JBSuckerDeploymentConfig calldata suckerDeploymentConfiguration,
+        JBSignedPermissionsData calldata signedPermissions,
+        bytes calldata signature
+    )
+        external
+        override
+        returns (address[] memory suckers)
+    {
         address owner = PROJECTS.ownerOf(projectId);
 
-        // `DEPLOY_SUCKERS` authorizes this wrapper to ask the registry for new suckers, but it does not authorize
-        // choosing a non-default remote peer.
-        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.DEPLOY_SUCKERS});
-
-        // Mirror the registry's explicit-peer gate against the original project authority before this wrapper becomes
-        // the registry caller.
-        _requireExplicitSuckerPeerPermissionFrom({
-            account: owner, projectId: projectId, suckerDeploymentConfiguration: suckerDeploymentConfiguration
+        // Enforce caller permissions first.
+        _requireDeploySuckersPermissions({
+            owner: owner, projectId: projectId, suckerDeploymentConfiguration: suckerDeploymentConfiguration
         });
 
-        // Deploy the suckers.
-        // Note: the salt includes `_msgSender()` for replay protection. Cross-chain deterministic
-        // address matching requires using the same sender address on each chain.
-        suckers = SUCKER_REGISTRY.deploySuckersFor({
-            projectId: projectId,
-            salt: keccak256(abi.encode(suckerDeploymentConfiguration.salt, _msgSender())),
-            configurations: suckerDeploymentConfiguration.deployerConfigurations
+        // Apply the inline signed grant for this deployer if it does not already hold the required permissions.
+        _ensureSignedPermissions({
+            owner: owner, projectId: projectId, signedPermissions: signedPermissions, signature: signature
         });
+
+        return _deploySuckersFor({projectId: projectId, suckerDeploymentConfiguration: suckerDeploymentConfiguration});
     }
 
     /// @notice Creates a project with a 721 tiers hook attached and with suckers.
@@ -299,6 +327,10 @@ contract JBOmnichainDeployer is
         override
         returns (uint256 rulesetId, IJB721TiersHook hook)
     {
+        _requireLaunchRulesetsPermissions({
+            owner: PROJECTS.ownerOf(projectId), projectId: projectId, projectUri: projectUri
+        });
+
         return _launchRulesetsFor({
             projectId: projectId,
             projectUri: projectUri,
@@ -329,6 +361,101 @@ contract JBOmnichainDeployer is
         override
         returns (uint256 rulesetId, IJB721TiersHook hook)
     {
+        _requireLaunchRulesetsPermissions({
+            owner: PROJECTS.ownerOf(projectId), projectId: projectId, projectUri: projectUri
+        });
+
+        return _launchRulesetsFor({
+            projectId: projectId,
+            projectUri: projectUri,
+            deploy721Config: _default721Config(rulesetConfigurations),
+            rulesetConfigurations: rulesetConfigurations,
+            terminalConfigurations: terminalConfigurations,
+            memo: memo
+        });
+    }
+
+    /// @notice Launches new rulesets for a project with a 721 tiers hook attached, applying an inline signed
+    /// permission grant to authorize this deployer in the same transaction.
+    /// @dev If this deployer already holds all permissions in `signedPermissions`, the signature is skipped so mempool
+    /// front-running cannot DoS the call.
+    /// @param projectId The ID of the project to launch the rulesets for.
+    /// @param projectUri The project's metadata URI. Pass an empty string to leave it unchanged.
+    /// @param deploy721Config The 721 hook deployment config (hook config + cash-out flag + salt).
+    /// @param rulesetConfigurations The rulesets to launch. Custom data hooks are read from each ruleset's metadata.
+    /// @param terminalConfigurations The terminals to set up for the project.
+    /// @param memo A memo to pass along to the emitted event.
+    /// @param signedPermissions The signed permission grant targeting this deployer and `projectId`.
+    /// @param signature The project owner's EIP-712 or ERC-1271 signature over `signedPermissions`.
+    /// @return rulesetId The ID of the newly launched rulesets.
+    /// @return hook The 721 tiers hook that was deployed for the project.
+    function launchRulesetsFor(
+        uint256 projectId,
+        string calldata projectUri,
+        JBOmnichain721Config memory deploy721Config,
+        JBRulesetConfig[] memory rulesetConfigurations,
+        JBTerminalConfig[] calldata terminalConfigurations,
+        string calldata memo,
+        JBSignedPermissionsData calldata signedPermissions,
+        bytes calldata signature
+    )
+        external
+        override
+        returns (uint256 rulesetId, IJB721TiersHook hook)
+    {
+        address owner = PROJECTS.ownerOf(projectId);
+
+        _requireLaunchRulesetsPermissions({owner: owner, projectId: projectId, projectUri: projectUri});
+
+        _ensureSignedPermissions({
+            owner: owner, projectId: projectId, signedPermissions: signedPermissions, signature: signature
+        });
+
+        return _launchRulesetsFor({
+            projectId: projectId,
+            projectUri: projectUri,
+            deploy721Config: deploy721Config,
+            rulesetConfigurations: rulesetConfigurations,
+            terminalConfigurations: terminalConfigurations,
+            memo: memo
+        });
+    }
+
+    /// @notice Launches new rulesets for a project with a default (empty-tier) 721 hook, applying an inline signed
+    /// permission grant to authorize this deployer in the same transaction.
+    /// @dev Uses `baseCurrency` from the first ruleset and `decimals = 18` for the default 721 config. If this
+    /// deployer already holds all permissions in `signedPermissions`, the signature is skipped so mempool
+    /// front-running cannot DoS the call.
+    /// @param projectId The ID of the project to launch the rulesets for.
+    /// @param projectUri The project's metadata URI. Pass an empty string to leave it unchanged.
+    /// @param rulesetConfigurations The rulesets to launch.
+    /// @param terminalConfigurations The terminals to set up for the project.
+    /// @param memo A memo to pass along to the emitted event.
+    /// @param signedPermissions The signed permission grant targeting this deployer and `projectId`.
+    /// @param signature The project owner's EIP-712 or ERC-1271 signature over `signedPermissions`.
+    /// @return rulesetId The ID of the newly launched rulesets.
+    /// @return hook The 721 tiers hook that was deployed for the project.
+    function launchRulesetsFor(
+        uint256 projectId,
+        string calldata projectUri,
+        JBRulesetConfig[] memory rulesetConfigurations,
+        JBTerminalConfig[] calldata terminalConfigurations,
+        string calldata memo,
+        JBSignedPermissionsData calldata signedPermissions,
+        bytes calldata signature
+    )
+        external
+        override
+        returns (uint256 rulesetId, IJB721TiersHook hook)
+    {
+        address owner = PROJECTS.ownerOf(projectId);
+
+        _requireLaunchRulesetsPermissions({owner: owner, projectId: projectId, projectUri: projectUri});
+
+        _ensureSignedPermissions({
+            owner: owner, projectId: projectId, signedPermissions: signedPermissions, signature: signature
+        });
+
         return _launchRulesetsFor({
             projectId: projectId,
             projectUri: projectUri,
@@ -368,6 +495,10 @@ contract JBOmnichainDeployer is
         override
         returns (uint256 rulesetId, IJB721TiersHook hook)
     {
+        _requirePermissionFrom({
+            account: PROJECTS.ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.QUEUE_RULESETS
+        });
+
         return _queueRulesetsOf({
             projectId: projectId,
             deploy721Config: deploy721Config,
@@ -394,6 +525,90 @@ contract JBOmnichainDeployer is
         override
         returns (uint256 rulesetId, IJB721TiersHook hook)
     {
+        _requirePermissionFrom({
+            account: PROJECTS.ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.QUEUE_RULESETS
+        });
+
+        return _queueRulesetsOf({
+            projectId: projectId,
+            deploy721Config: _default721Config(rulesetConfigurations),
+            rulesetConfigurations: rulesetConfigurations,
+            memo: memo
+        });
+    }
+
+    /// @notice Queues new rulesets for a project with a 721 tiers hook attached, applying an inline signed permission
+    /// grant to authorize this deployer in the same transaction.
+    /// @dev If `deploy721Config.deployTiersHookConfig.tiersConfig.tiers.length > 0`, a new 721 hook is deployed.
+    /// Otherwise, the 721 hook from the latest ruleset is carried forward. If this deployer already holds all
+    /// permissions in `signedPermissions`, the signature is skipped so mempool front-running cannot DoS the call.
+    /// @param projectId The ID of the project to queue the rulesets for.
+    /// @param deploy721Config The 721 hook deployment config (hook config + cash-out flag + salt).
+    /// @param rulesetConfigurations The rulesets to queue. Custom data hooks are read from each ruleset's metadata.
+    /// @param memo A memo to pass along to the emitted event.
+    /// @param signedPermissions The signed permission grant targeting this deployer and `projectId`.
+    /// @param signature The project owner's EIP-712 or ERC-1271 signature over `signedPermissions`.
+    /// @return rulesetId The ID of the newly queued rulesets.
+    /// @return hook The 721 tiers hook (newly deployed or carried forward from the previous ruleset).
+    function queueRulesetsOf(
+        uint256 projectId,
+        JBOmnichain721Config memory deploy721Config,
+        JBRulesetConfig[] memory rulesetConfigurations,
+        string calldata memo,
+        JBSignedPermissionsData calldata signedPermissions,
+        bytes calldata signature
+    )
+        external
+        override
+        returns (uint256 rulesetId, IJB721TiersHook hook)
+    {
+        address owner = PROJECTS.ownerOf(projectId);
+
+        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.QUEUE_RULESETS});
+
+        _ensureSignedPermissions({
+            owner: owner, projectId: projectId, signedPermissions: signedPermissions, signature: signature
+        });
+
+        return _queueRulesetsOf({
+            projectId: projectId,
+            deploy721Config: deploy721Config,
+            rulesetConfigurations: rulesetConfigurations,
+            memo: memo
+        });
+    }
+
+    /// @notice Queues new rulesets for a project with a default (empty-tier) 721 hook, applying an inline signed
+    /// permission grant to authorize this deployer in the same transaction.
+    /// @dev Uses `baseCurrency` from the first ruleset and `decimals = 18` for the default 721 config. With 0 tiers in
+    /// the default config, the existing hook is always carried forward. If this deployer already holds all permissions
+    /// in `signedPermissions`, the signature is skipped so mempool front-running cannot DoS the call.
+    /// @param projectId The ID of the project to queue the rulesets for.
+    /// @param rulesetConfigurations The rulesets to queue.
+    /// @param memo A memo to pass along to the emitted event.
+    /// @param signedPermissions The signed permission grant targeting this deployer and `projectId`.
+    /// @param signature The project owner's EIP-712 or ERC-1271 signature over `signedPermissions`.
+    /// @return rulesetId The ID of the newly queued rulesets.
+    /// @return hook The 721 tiers hook carried forward from the previous ruleset.
+    function queueRulesetsOf(
+        uint256 projectId,
+        JBRulesetConfig[] memory rulesetConfigurations,
+        string calldata memo,
+        JBSignedPermissionsData calldata signedPermissions,
+        bytes calldata signature
+    )
+        external
+        override
+        returns (uint256 rulesetId, IJB721TiersHook hook)
+    {
+        address owner = PROJECTS.ownerOf(projectId);
+
+        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.QUEUE_RULESETS});
+
+        _ensureSignedPermissions({
+            owner: owner, projectId: projectId, signedPermissions: signedPermissions, signature: signature
+        });
+
         return _queueRulesetsOf({
             projectId: projectId,
             deploy721Config: _default721Config(rulesetConfigurations),
@@ -772,6 +987,83 @@ contract JBOmnichainDeployer is
         });
     }
 
+    /// @notice Internal implementation of `deploySuckersFor`.
+    /// @dev Caller must have already passed permission checks before invoking this internal helper.
+    /// @param projectId The ID of the project to deploy suckers for.
+    /// @param suckerDeploymentConfiguration The suckers to set up for the project.
+    /// @return suckers The addresses of the deployed suckers.
+    function _deploySuckersFor(
+        uint256 projectId,
+        JBSuckerDeploymentConfig calldata suckerDeploymentConfiguration
+    )
+        internal
+        returns (address[] memory suckers)
+    {
+        // Deploy the suckers.
+        // Note: the salt includes `_msgSender()` for replay protection. Cross-chain deterministic
+        // address matching requires using the same sender address on each chain.
+        suckers = SUCKER_REGISTRY.deploySuckersFor({
+            projectId: projectId,
+            salt: keccak256(abi.encode(suckerDeploymentConfiguration.salt, _msgSender())),
+            configurations: suckerDeploymentConfiguration.deployerConfigurations
+        });
+    }
+
+    /// @notice Applies an inline signed permission grant targeting this deployer for `projectId`, skipping submission
+    /// if this deployer already holds every requested permission (defeating mempool signature front-running DoS
+    /// without using `try/catch`).
+    /// @param owner The project owner whose signature is being verified.
+    /// @param projectId The project ID that the signed grant must be scoped to.
+    /// @param signedPermissions The signed permission grant targeting `address(this)` and `projectId`.
+    /// @param signature The owner's EIP-712 or ERC-1271 signature.
+    function _ensureSignedPermissions(
+        address owner,
+        uint256 projectId,
+        JBSignedPermissionsData calldata signedPermissions,
+        bytes calldata signature
+    )
+        internal
+    {
+        // Reject grants targeting another operator or another project.
+        if (signedPermissions.operator != address(this) || signedPermissions.projectId != projectId) {
+            revert JBOmnichainDeployer_InvalidSignedPermissions({
+                expectedOperator: address(this),
+                actualOperator: signedPermissions.operator,
+                expectedProjectId: projectId,
+                actualProjectId: signedPermissions.projectId
+            });
+        }
+
+        // Pre-check whether this deployer already holds every permission listed in the signed grant.
+        // Skip vacuous truth on empty arrays so `grantPermissionsForBySig` still rejects empty grants.
+        uint256 count = signedPermissions.permissionIds.length;
+        if (count != 0) {
+            uint256[] memory permissionIds = new uint256[](count);
+            for (uint256 i; i < count;) {
+                permissionIds[i] = signedPermissions.permissionIds[i];
+                unchecked {
+                    ++i;
+                }
+            }
+
+            if (PERMISSIONS.hasPermissions({
+                    operator: address(this),
+                    account: owner,
+                    projectId: projectId,
+                    permissionIds: permissionIds,
+                    includeRoot: true,
+                    includeWildcardProjectId: true
+                })) {
+                return;
+            }
+        }
+
+        // Submit the signed grant to JBPermissions.
+        PERMISSIONS.grantPermissionsForBySig({
+            account: owner, signedPermissions: signedPermissions, signature: signature
+        });
+    }
+
     /// @notice Internal implementation of `launchProjectFor`.
     /// @return projectId The ID of the newly launched project.
     /// @return hook The 721 tiers hook that was deployed for the project.
@@ -843,6 +1135,7 @@ contract JBOmnichainDeployer is
     }
 
     /// @notice Internal implementation of `launchRulesetsFor`.
+    /// @dev Caller must have already passed permission checks before invoking this internal helper.
     /// @return rulesetId The ID of the newly launched rulesets.
     /// @return hook The 721 tiers hook that was deployed for the project.
     function _launchRulesetsFor(
@@ -856,20 +1149,6 @@ contract JBOmnichainDeployer is
         internal
         returns (uint256 rulesetId, IJB721TiersHook hook)
     {
-        address owner = PROJECTS.ownerOf(projectId);
-
-        // Enforce permissions. Use LAUNCH_RULESETS (not QUEUE_RULESETS) because this function calls
-        // controller.launchRulesetsFor, which sets terminals and requires the broader launch permission.
-        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.LAUNCH_RULESETS});
-
-        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.SET_TERMINALS});
-
-        if (bytes(projectUri).length != 0) {
-            _requirePermissionFrom({
-                account: owner, projectId: projectId, permissionId: JBPermissionIds.SET_PROJECT_URI
-            });
-        }
-
         // Existing projects must still be controlled by this deployer's canonical controller.
         _requireController({projectId: projectId, allowUnset: true});
 
@@ -897,6 +1176,7 @@ contract JBOmnichainDeployer is
     }
 
     /// @notice Internal implementation of `queueRulesetsOf`.
+    /// @dev Caller must have already passed permission checks before invoking this internal helper.
     /// @return rulesetId The ID of the newly queued rulesets.
     /// @return hook The 721 tiers hook (newly deployed or carried forward from the previous ruleset).
     function _queueRulesetsOf(
@@ -908,11 +1188,6 @@ contract JBOmnichainDeployer is
         internal
         returns (uint256 rulesetId, IJB721TiersHook hook)
     {
-        // Enforce permissions.
-        _requirePermissionFrom({
-            account: PROJECTS.ownerOf(projectId), projectId: projectId, permissionId: JBPermissionIds.QUEUE_RULESETS
-        });
-
         // Existing projects must still be controlled by this deployer's canonical controller.
         _requireController({projectId: projectId, allowUnset: true});
 
@@ -1090,6 +1365,29 @@ contract JBOmnichainDeployer is
         }
     }
 
+    /// @notice Enforces caller permissions for `deploySuckersFor`.
+    /// @param owner The project owner whose permission table is checked.
+    /// @param projectId The ID of the project to deploy suckers for.
+    /// @param suckerDeploymentConfiguration The sucker deployment configuration to inspect.
+    function _requireDeploySuckersPermissions(
+        address owner,
+        uint256 projectId,
+        JBSuckerDeploymentConfig calldata suckerDeploymentConfiguration
+    )
+        internal
+        view
+    {
+        // `DEPLOY_SUCKERS` authorizes this wrapper to ask the registry for new suckers, but it does not authorize
+        // choosing a non-default remote peer.
+        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.DEPLOY_SUCKERS});
+
+        // Mirror the registry's explicit-peer gate against the original project authority before this wrapper becomes
+        // the registry caller.
+        _requireExplicitSuckerPeerPermissionFrom({
+            account: owner, projectId: projectId, suckerDeploymentConfiguration: suckerDeploymentConfiguration
+        });
+    }
+
     /// @notice Revert unless the caller may set explicit sucker peers for `projectId`.
     /// @dev The registry enforces this against its direct caller. Since this deployer wraps the registry call, it must
     /// mirror the check against the original caller so `DEPLOY_SUCKERS` alone cannot smuggle in arbitrary peers.
@@ -1125,6 +1423,30 @@ contract JBOmnichainDeployer is
                 // Skip overflow checks because `i` is bounded by the calldata array length.
                 ++i;
             }
+        }
+    }
+
+    /// @notice Enforces caller permissions for `launchRulesetsFor`.
+    /// @param owner The project owner whose permission table is checked.
+    /// @param projectId The ID of the project to launch rulesets for.
+    /// @param projectUri The project's metadata URI (non-empty requires `SET_PROJECT_URI`).
+    function _requireLaunchRulesetsPermissions(
+        address owner,
+        uint256 projectId,
+        string calldata projectUri
+    )
+        internal
+        view
+    {
+        // Use LAUNCH_RULESETS (not QUEUE_RULESETS) because this function calls controller.launchRulesetsFor, which
+        // sets terminals and requires the broader launch permission.
+        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.LAUNCH_RULESETS});
+        _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.SET_TERMINALS});
+
+        if (bytes(projectUri).length != 0) {
+            _requirePermissionFrom({
+                account: owner, projectId: projectId, permissionId: JBPermissionIds.SET_PROJECT_URI
+            });
         }
     }
 }
