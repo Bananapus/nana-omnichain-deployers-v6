@@ -32,6 +32,7 @@ import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Recei
 import {Context} from "@openzeppelin/contracts/utils/Context.sol";
 import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {IJBOmnichainDeployer} from "./interfaces/IJBOmnichainDeployer.sol";
+import {IJBOmnichainDeployerSigned} from "./interfaces/IJBOmnichainDeployerSigned.sol";
 import {JBDeployerHookConfig} from "./structs/JBDeployerHookConfig.sol";
 import {JBOmnichain721Config} from "./structs/JBOmnichain721Config.sol";
 import {JBSuckerDeploymentConfig} from "./structs/JBSuckerDeploymentConfig.sol";
@@ -51,6 +52,7 @@ contract JBOmnichainDeployer is
     ERC2771Context,
     JBPermissioned,
     IJBOmnichainDeployer,
+    IJBOmnichainDeployerSigned,
     IJBRulesetDataHook,
     IJBPeerChainAdjustedAccounts,
     IJBPayerTracker,
@@ -954,6 +956,7 @@ contract JBOmnichainDeployer is
     /// @return flag A flag indicating if the provided interface ID is supported.
     function supportsInterface(bytes4 interfaceId) public view virtual override returns (bool flag) {
         return interfaceId == type(IJBOmnichainDeployer).interfaceId
+            || interfaceId == type(IJBOmnichainDeployerSigned).interfaceId
             || interfaceId == type(IJBRulesetDataHook).interfaceId
             || interfaceId == type(IJBPeerChainAdjustedAccounts).interfaceId
             || interfaceId == type(IJBPayerTracker).interfaceId || interfaceId == type(IERC721Receiver).interfaceId
