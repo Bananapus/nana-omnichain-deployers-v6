@@ -890,6 +890,12 @@ contract JBOmnichainDeployer is
             use721ForCashOut: deploy721Config.useDataHookForCashOut
         });
 
+        // Pre-assign the canonical controller while unset so `CONTROLLER.launchRulesetsFor` does not attempt
+        // unauthorized self-assignment under an ownerless `JBDirectory`.
+        if (address(DIRECTORY.controllerOf(projectId)) == address(0)) {
+            DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(address(CONTROLLER))});
+        }
+
         // Configure the rulesets.
         rulesetId = CONTROLLER.launchRulesetsFor({
             projectId: projectId,
