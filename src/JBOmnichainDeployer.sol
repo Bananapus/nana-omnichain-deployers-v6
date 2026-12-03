@@ -808,6 +808,12 @@ contract JBOmnichainDeployer is
             use721ForCashOut: deploy721Config.useDataHookForCashOut
         });
 
+        // Assign the canonical controller while this deployer is the recorded project creator/owner so launches work
+        // when only the project creator or owner can set the first controller.
+        if (address(DIRECTORY.controllerOf(projectId)) == address(0)) {
+            DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(address(CONTROLLER))});
+        }
+
         // Launch the rulesets for the reserved project.
         CONTROLLER.launchRulesetsFor({
             projectId: projectId,
