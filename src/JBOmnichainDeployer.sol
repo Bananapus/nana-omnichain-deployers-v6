@@ -446,14 +446,16 @@ contract JBOmnichainDeployer is
         totalSupply = context.totalSupply;
         effectiveSurplusValue = context.surplus.value;
 
-        // If the ruleset aggregates cross-chain state, add remote supply and surplus.
+        // If the ruleset aggregates cross-chain state, read remote supply and surplus from a single coupled registry
+        // pass so both sides come from the same winning per-chain snapshots and policy checks.
         if (!context.scopeCashOutsToLocalBalances) {
-            totalSupply += SUCKER_REGISTRY.remoteTotalSupplyOf(context.projectId);
-            effectiveSurplusValue += SUCKER_REGISTRY.totalRemoteSurplusOf({
+            (uint256 remoteTotalSupply, uint256 remoteTotalSurplus) = SUCKER_REGISTRY.remoteAccountingOf({
                 projectId: context.projectId,
-                decimals: context.surplus.decimals,
-                currency: uint256(context.surplus.currency)
+                currency: uint256(context.surplus.currency),
+                decimals: context.surplus.decimals
             });
+            totalSupply += remoteTotalSupply;
+            effectiveSurplusValue += remoteTotalSurplus;
         }
 
         // Will hold the 721 hook's cash out specifications (always 0 or 1 element).
@@ -806,6 +808,12 @@ contract JBOmnichainDeployer is
             use721ForCashOut: deploy721Config.useDataHookForCashOut
         });
 
+        // Assign the canonical controller while this deployer is the recorded project creator/owner so launches work
+        // when only the project creator or owner can set the first controller.
+        if (address(DIRECTORY.controllerOf(projectId)) == address(0)) {
+            DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(address(CONTROLLER))});
+        }
+
         // Launch the rulesets for the reserved project.
         CONTROLLER.launchRulesetsFor({
             projectId: projectId,
@@ -881,6 +889,12 @@ contract JBOmnichainDeployer is
             hook721: hook,
             use721ForCashOut: deploy721Config.useDataHookForCashOut
         });
+
+        // Pre-assign the canonical controller while unset so `CONTROLLER.launchRulesetsFor` does not attempt
+        // unauthorized self-assignment under an ownerless `JBDirectory`.
+        if (address(DIRECTORY.controllerOf(projectId)) == address(0)) {
+            DIRECTORY.setControllerOf({projectId: projectId, controller: IERC165(address(CONTROLLER))});
+        }
 
         // Configure the rulesets.
         rulesetId = CONTROLLER.launchRulesetsFor({
