@@ -174,10 +174,12 @@ contract JBOmnichainDeployer is
 
     /// @notice Deploy new cross-chain suckers for an existing project. Each sucker enables token bridging between this
     /// chain and a peer chain. The registry also maps configured tokens on each new sucker in the same call.
-    /// @dev Only the project's owner or an operator with `JBPermissionIds.DEPLOY_SUCKERS` can call this. Supplying
-    /// an explicit non-default peer also requires `JBPermissionIds.SET_SUCKER_PEER`, matching the registry's
-    /// direct-call authorization model. The salt includes `msg.sender` for replay protection — the same sender must
-    /// call on both chains for deterministic address matching.
+    /// @dev Only the project's owner or an operator with project-scoped `JBPermissionIds.DEPLOY_SUCKERS` can call this
+    /// for default same-address peers (`peer == bytes32(0)`). Supplying an explicit non-default peer or relying on a
+    /// wildcard (`projectId == 0`) `DEPLOY_SUCKERS` grant also requires `JBPermissionIds.SET_SUCKER_PEER` (or `ROOT`),
+    /// matching the registry's direct-call authorization model. The salt includes `msg.sender` for replay protection,
+    /// and the registry mixes both `projectOwner` and the deployer address so cross-chain default peering requires
+    /// matching project owner and caller on both chains.
     /// @param projectId The ID of the project to deploy suckers for.
     /// @param suckerDeploymentConfiguration The suckers to set up for the project.
     /// @return suckers The addresses of the deployed suckers.
@@ -1125,9 +1127,12 @@ contract JBOmnichainDeployer is
                 account: owner, projectId: projectId, suckerDeploymentConfiguration: suckerDeploymentConfiguration
             });
 
+            // Mix `owner` alongside `_msgSender()` so a launch relayer cannot collide a project launched for `owner`
+            // with another project launched for a different owner on a remote chain while `address(this)` temporarily
+            // holds the project NFT.
             suckers = SUCKER_REGISTRY.deploySuckersFor({
                 projectId: projectId,
-                salt: keccak256(abi.encode(suckerDeploymentConfiguration.salt, _msgSender())),
+                salt: keccak256(abi.encode(suckerDeploymentConfiguration.salt, owner, _msgSender())),
                 configurations: suckerDeploymentConfiguration.deployerConfigurations
             });
         }
@@ -1383,6 +1388,26 @@ contract JBOmnichainDeployer is
         // `DEPLOY_SUCKERS` authorizes this wrapper to ask the registry for new suckers, but it does not authorize
         // choosing a non-default remote peer.
         _requirePermissionFrom({account: owner, projectId: projectId, permissionId: JBPermissionIds.DEPLOY_SUCKERS});
+
+        // Mirror the registry's wildcard gate: a wildcard (`projectId == 0`) `DEPLOY_SUCKERS` grant without
+        // project-scoped `DEPLOY_SUCKERS` (or `ROOT`) also requires `SET_SUCKER_PEER` so a delegated operator cannot
+        // pair against an unsolicited project permissionlessly launched for `owner` on a remote chain.
+        address sender = _msgSender();
+        if (
+            sender != owner
+                && !PERMISSIONS.hasPermission({
+                    operator: sender,
+                    account: owner,
+                    projectId: projectId,
+                    permissionId: JBPermissionIds.DEPLOY_SUCKERS,
+                    includeRoot: true,
+                    includeWildcardProjectId: false
+                })
+        ) {
+            _requirePermissionFrom({
+                account: owner, projectId: projectId, permissionId: JBPermissionIds.SET_SUCKER_PEER
+            });
+        }
 
         // Mirror the registry's explicit-peer gate against the original project authority before this wrapper becomes
         // the registry caller.

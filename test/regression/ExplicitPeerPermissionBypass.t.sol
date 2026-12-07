@@ -124,6 +124,58 @@ contract ExplicitPeerPermissionBypassTest is TestBaseWorkflow {
         );
     }
 
+    function test_wrapperRequiresSetSuckerPeerForWildcardDeploySuckers() public {
+        JBSuckerDeployerConfig[] memory configs = _explicitPeerConfig(bytes32(0));
+
+        // Grant only wildcard (`projectId == 0`) DEPLOY_SUCKERS to the operator (no project-scoped grant, no
+        // SET_SUCKER_PEER), while the wrapper itself has project-scoped DEPLOY_SUCKERS.
+        vm.prank(projectOwner);
+        jbPermissions()
+            .setPermissionsFor({
+            account: projectOwner,
+            permissionsData: JBPermissionsData({
+            operator: deployOperator, projectId: 0, permissionIds: _one(JBPermissionIds.DEPLOY_SUCKERS)
+        })
+        });
+        _grant(projectOwner, address(deployer), _one(JBPermissionIds.DEPLOY_SUCKERS));
+
+        vm.prank(deployOperator);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                JBPermissioned.JBPermissioned_Unauthorized.selector,
+                projectOwner,
+                deployOperator,
+                projectId,
+                JBPermissionIds.SET_SUCKER_PEER
+            )
+        );
+        deployer.deploySuckersFor(
+            projectId,
+            // forge-lint: disable-next-line(unsafe-typecast)
+            JBSuckerDeploymentConfig({deployerConfigurations: configs, salt: bytes32("wildcard-op")})
+        );
+
+        // Adding wildcard SET_SUCKER_PEER authorizes the operator.
+        vm.prank(projectOwner);
+        jbPermissions()
+            .setPermissionsFor({
+            account: projectOwner,
+            permissionsData: JBPermissionsData({
+            operator: deployOperator,
+            projectId: 0,
+            permissionIds: _two(JBPermissionIds.DEPLOY_SUCKERS, JBPermissionIds.SET_SUCKER_PEER)
+        })
+        });
+
+        vm.prank(deployOperator);
+        address[] memory suckers = deployer.deploySuckersFor(
+            projectId,
+            // forge-lint: disable-next-line(unsafe-typecast)
+            JBSuckerDeploymentConfig({deployerConfigurations: configs, salt: bytes32("wildcard-op")})
+        );
+        assertEq(suckers.length, 1);
+    }
+
     function _explicitPeerConfig(bytes32 explicitPeer) internal view returns (JBSuckerDeployerConfig[] memory configs) {
         configs = new JBSuckerDeployerConfig[](1);
         configs[0] = JBSuckerDeployerConfig({
